@@ -3,10 +3,16 @@
 Each call spends API quota. Not collected by pytest.
 
     python manual_test.py status
-    python manual_test.py scrape_html --url https://example.com --args '{"screenshot":"top","max_age":3600000}'
+    python manual_test.py scrape_html --url https://example.com --screenshot --args '{"max_age":3600000}'
+    python manual_test.py scrape_html --url https://example.com --token-cap 20 --cookies 'cookie_name=value'
     python manual_test.py get_screenshot --url https://example.com --args '{"wait_for_selector":"body"}'
-    python manual_test.py get_screenshot --url https://example.com --args '{"screenshot":"1920x1080-75"}'
+    python manual_test.py get_screenshot --url https://example.com --args '{"screenshot":"1920x1080-75"}' --token-cap 20
     python manual_test.py web_search --query "python web scraping" --args '{"country":"us","num_results":10}'
+
+--token-cap applies to scrape_html, scrape_markdown, get_screenshot, and
+scrape_json; --cookies to scrape_html, scrape_markdown, and get_screenshot;
+--screenshot to scrape_html and scrape_json. Set the get_screenshot area with
+--args. Cookie values are never printed.
 
 Add --async to call ainvoke instead of invoke. The token comes from --token,
 MRSCRAPER_API_KEY / MRSCRAPER_API_TOKEN, or MRSCRAPER_API_TOKEN=... in .env.
@@ -27,6 +33,8 @@ from datetime import datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Optional
+
+from pydantic import ValidationError
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "src"))
@@ -50,6 +58,17 @@ TOOLS = {
     "scrape_json": MrScraperScrapeJSON,
     "web_search": MrScraperWebSearch,
 }
+
+# Options with their own flag, and the tools that accept them.
+FLAG_OPTIONS = {
+    "token_cap": (
+        "--token-cap",
+        ("scrape_html", "scrape_markdown", "get_screenshot", "scrape_json"),
+    ),
+    "cookies": ("--cookies", ("scrape_html", "scrape_markdown", "get_screenshot")),
+    "screenshot": ("--screenshot", ("scrape_html", "scrape_json")),
+}
+REDACTED = "[REDACTED]"
 
 
 def load_token(cli_token: Optional[str]) -> str:
@@ -76,10 +95,10 @@ def check_sdk_version() -> None:
     except PackageNotFoundError:
         sys.exit("mrscraper-sdk is not installed. Run: pip install -e .")
     major_minor = tuple(int(p) for p in installed.split(".")[:2])
-    if major_minor != (0, 12):
+    if major_minor != (0, 14):
         sys.exit(
-            f"mrscraper-sdk {installed} is installed but >=0.12.0,<0.13.0 is required.\n"
-            "Run: pip install -U 'mrscraper-sdk>=0.12.0,<0.13.0'"
+            f"mrscraper-sdk {installed} is installed but >=0.14.0,<0.15.0 is required.\n"
+            "Run: pip install -U 'mrscraper-sdk>=0.14.0,<0.15.0'"
         )
 
 
@@ -87,6 +106,20 @@ def build_payload(args: argparse.Namespace) -> dict[str, Any]:
     options = json.loads(args.args)
     if not isinstance(options, dict):
         raise TypeError("--args must be a JSON object")
+    flags = {
+        "token_cap": args.token_cap,
+        "cookies": args.cookies,
+        "screenshot": True if args.screenshot else None,
+    }
+    for name, value in flags.items():
+        if value is None:
+            continue
+        flag, tools = FLAG_OPTIONS[name]
+        if args.tool not in tools:
+            raise ValueError(f"{flag} does not apply to {args.tool}")
+        if name in options:
+            raise ValueError(f"Set {name} with {flag} or --args, not both")
+        options[name] = value
     if args.tool == "status":
         return options
     return {
@@ -95,6 +128,29 @@ def build_payload(args: argparse.Namespace) -> dict[str, Any]:
         ),
         **options,
     }
+
+
+def redact(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return the tool input with the cookies value hidden."""
+    return {
+        key: REDACTED if key == "cookies" else value for key, value in payload.items()
+    }
+
+
+def safe_error(exc: Exception, payload: dict[str, Any]) -> str:
+    """Return the error text without the cookies value."""
+    if isinstance(exc, ValidationError):
+        # Validation errors echo input values, so show only fields and messages.
+        details = "; ".join(
+            f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+            for error in exc.errors(include_input=False, include_url=False)
+        )
+        return f"ValidationError: {details}"
+    message = f"{type(exc).__name__}: {exc}"
+    cookies = payload.get("cookies")
+    if isinstance(cookies, str) and cookies.strip():
+        message = message.replace(cookies, REDACTED)
+    return message
 
 
 def image_extension(content: bytes) -> str:
@@ -156,20 +212,36 @@ async def main() -> int:
     parser.add_argument(
         "--args", default="{}", help="JSON overrides using Python snake_case names"
     )
+    parser.add_argument(
+        "--token-cap",
+        type=int,
+        help="token_cap for scrape_html, scrape_markdown, get_screenshot, or scrape_json",
+    )
+    parser.add_argument(
+        "--cookies", help="cookies for scrape_html, scrape_markdown, or get_screenshot"
+    )
+    parser.add_argument(
+        "--screenshot",
+        action="store_true",
+        help="send screenshot=True with scrape_html or scrape_json",
+    )
 
     args = parser.parse_args()
+    try:
+        payload = build_payload(args)
+    except (TypeError, ValueError) as exc:
+        parser.error(str(exc))
     check_sdk_version()
 
     tool = TOOLS[args.tool](token=load_token(args.token))
-    payload = build_payload(args)
-    print(f"tool:  {tool.name}\ninput: {json.dumps(payload)}\n")
+    print(f"tool:  {tool.name}\ninput: {json.dumps(redact(payload))}\n")
 
     started = time.perf_counter()
     try:
         raw = await tool.ainvoke(payload) if args.use_async else tool.invoke(payload)
     except Exception as exc:  # noqa: BLE001 - show the error instead of a traceback
         print(
-            f"FAIL after {time.perf_counter() - started:.1f}s: {type(exc).__name__}: {exc}"
+            f"FAIL after {time.perf_counter() - started:.1f}s: {safe_error(exc, payload)}"
         )
         return 1
     elapsed = time.perf_counter() - started

@@ -12,7 +12,8 @@ Usage:
 
 The token is read from --token, MRSCRAPER_API_KEY / MRSCRAPER_API_TOKEN, or the
 repo's .env file. Full responses are written to debug_results/ (git-ignored);
-screenshots (base64 in the response) are also decoded to image files.
+screenshots (base64 in the response) are also decoded to image files. Cookie
+values are never printed.
 """
 
 from __future__ import annotations
@@ -29,15 +30,19 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Optional
 
+from pydantic import ValidationError
+
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from langchain_mrscraper import MrScraperToolkit
 
-MIN_SDK = (0, 12, 0)
-MAX_SDK = (0, 13, 0)
+MIN_SDK = (0, 14, 0)
+MAX_SDK = (0, 15, 0)
 URL = "https://example.com"
 BOOKS = "https://books.toscrape.com/"
+COOKIES = "cookie_name=value"
+REDACTED = "[REDACTED]"
 
 # (case label, tool name, input) in run order. Account goes first because it is
 # cheap and confirms the token before quota is spent on scraping.
@@ -64,16 +69,28 @@ CASES: list[tuple[str, str, dict[str, Any]]] = [
         for area in ("top", "1280x800", "1920x1080-75")
     ],
     (
+        "get_screenshot_options",
+        "mrscraper_get_screenshot",
+        {
+            "url": URL,
+            "screenshot": "top",
+            "timeout": 120,
+            "token_cap": 20,
+            "cookies": COOKIES,
+        },
+    ),
+    (
         "scrape_html_options",
         "mrscraper_scrape_html",
         {
             "url": URL,
-            "screenshot": "top",
+            "screenshot": True,
             "browser_rendering": False,
             "max_age": 3600000,
             "geo_code": "gb",
             "wait_for_selector": "body",
             "timeout": 120,
+            "token_cap": 20,
         },
     ),
     (
@@ -85,6 +102,8 @@ CASES: list[tuple[str, str, dict[str, Any]]] = [
             "block_resources": True,
             "geo_code": "us",
             "max_retries": 1,
+            "token_cap": 20,
+            "cookies": COOKIES,
         },
     ),
     (
@@ -99,6 +118,7 @@ CASES: list[tuple[str, str, dict[str, Any]]] = [
             "block_resources": True,
             "wait_for_selector": "body",
             "timeout": 120,
+            "token_cap": 20,
         },
     ),
     (
@@ -143,11 +163,34 @@ def check_sdk_version() -> None:
     parts = tuple(int(p) for p in installed.split(".")[:3] if p.isdigit())
     if not MIN_SDK <= parts < MAX_SDK:
         sys.exit(
-            f"mrscraper-sdk {installed} is installed but >=0.12.0,<0.13.0 is required "
+            f"mrscraper-sdk {installed} is installed but >=0.14.0,<0.15.0 is required "
             "(seven services are required).\n"
-            "Run: pip install -U 'mrscraper-sdk>=0.12.0,<0.13.0'"
+            "Run: pip install -U 'mrscraper-sdk>=0.14.0,<0.15.0'"
         )
     print(f"mrscraper-sdk {installed}")
+
+
+def redact(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return the tool input with the cookies value hidden."""
+    return {
+        key: REDACTED if key == "cookies" else value for key, value in payload.items()
+    }
+
+
+def safe_error(exc: Exception, payload: dict[str, Any]) -> str:
+    """Return the error text without the cookies value."""
+    if isinstance(exc, ValidationError):
+        # Validation errors echo input values, so show only fields and messages.
+        details = "; ".join(
+            f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+            for error in exc.errors(include_input=False, include_url=False)
+        )
+        return f"ValidationError: {details}"
+    message = f"{type(exc).__name__}: {exc}"
+    cookies = payload.get("cookies")
+    if isinstance(cookies, str) and cookies.strip():
+        message = message.replace(cookies, REDACTED)
+    return message
 
 
 def preview(data: Any, limit: int = 300) -> str:
@@ -240,7 +283,7 @@ async def main() -> int:
         if (args.only and not selected & set(args.only)) or selected & set(args.skip):
             continue
 
-        print(f"\n=== {label} ({name})\ninput: {json.dumps(payload)}")
+        print(f"\n=== {label} ({name})\ninput: {json.dumps(redact(payload))}")
         started = time.perf_counter()
         try:
             raw = await call_tool(tools[name], dict(payload), args.use_async)
@@ -248,10 +291,9 @@ async def main() -> int:
             result = json.loads(raw)
         except Exception as exc:  # noqa: BLE001 - report and keep going so one failure doesn't hide the rest
             elapsed = time.perf_counter() - started
-            print(f"ERROR after {elapsed:.1f}s: {type(exc).__name__}: {exc}")
-            summary.append(
-                (label, "FAIL", f"{type(exc).__name__}: {exc}"[:80], elapsed)
-            )
+            message = safe_error(exc, payload)
+            print(f"ERROR after {elapsed:.1f}s: {message}")
+            summary.append((label, "FAIL", message[:80], elapsed))
             continue
 
         status = result.get("status_code")

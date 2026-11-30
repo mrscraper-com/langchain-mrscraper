@@ -9,11 +9,18 @@ import os
 import re
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, ClassVar, Literal, Optional, Union
+from typing import Annotated, Any, ClassVar, Optional
 from urllib.parse import urlparse
 
 from langchain_core.tools import BaseTool
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    field_validator,
+)
 
 from mrscraper import MrScraper
 
@@ -44,85 +51,118 @@ def _run_coro_sync(coro: Any) -> Any:
 
 
 class _ToolInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    # Input models use comments, not docstrings, because a docstring would
+    # become the schema description. Validation errors leave out input values,
+    # so cookie values never appear in them.
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
 
-def _nonblank(value: Optional[str], name: str) -> Optional[str]:
-    if value is not None and not value.strip():
-        raise ValueError(f"{name} must be non-empty")
-    return value
+def _nonblank(name: str) -> AfterValidator:
+    """Reject optional text that is blank after trimming, as the SDK does."""
 
-
-class UrlInput(_ToolInput):
-    url: str = Field(description="Absolute HTTP or HTTPS URL of the page to process.")
-
-    @field_validator("url")
-    @classmethod
-    def _http_url(cls, value: str) -> str:
-        parsed = urlparse(value)
-        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
-            raise ValueError("url must be an HTTP or HTTPS URL")
+    def check(value: Optional[str]) -> Optional[str]:
+        if value is not None and not value.strip():
+            raise ValueError(f"{name} must be non-empty")
         return value
 
+    return AfterValidator(check)
 
-class PageInput(UrlInput):
-    """Page controls shared by HTML, Markdown, screenshots, and JSON extraction."""
 
-    timeout: int = Field(
-        default=300,
+def _trim(value: Any) -> Any:
+    """Trim text so its length checks apply to the value the SDK sends."""
+    return value.strip() if isinstance(value, str) else value
+
+
+# The largest integer the SDK accepts.
+_MAX_SDK_INTEGER = 2**53 - 1
+
+# Page controls shared by HTML, Markdown, screenshots, and JSON extraction.
+# Each schema lists its fields in the reference table order, so the tool
+# schema shows them in that order. Integers are strict, as in the SDK: they
+# reject booleans, floats, and strings. warm_start accepts only true or false.
+# The other booleans also accept Pydantic's lax forms, such as "true" or 1, and
+# pass a real boolean to the SDK.
+_BrowserRendering = Annotated[
+    Optional[bool],
+    Field(
+        description="Whether to load the page in a browser: true enables it, false disables it unless required. Omit to try without a browser first and switch automatically if blocked. waitForSelector forces true.",
+    ),
+]
+_Timeout = Annotated[
+    int,
+    Field(
         ge=1,
         le=330,
         strict=True,
-        description="Maximum seconds to wait for the scrape, from 1 to 330. The HTTP request allows 30 additional seconds.",
-    )
-    wait_for_selector: Optional[str] = Field(
-        default=None,
+        description="Maximum seconds to wait for the page to fully load before the request times out. Increase for slow or complex pages.",
+    ),
+]
+_WarmStart = Annotated[
+    bool,
+    Field(
+        strict=True,
+        description="Warm up session before going directly to the target URL.",
+    ),
+]
+_BlockResources = Annotated[
+    bool,
+    Field(
+        description="Block images, fonts, and stylesheets from loading. Speeds up scraping and reduces bandwidth usage.",
+    ),
+]
+_WaitForSelector = Annotated[
+    Optional[str],
+    Field(
         min_length=1,
         max_length=500,
-        description="CSS selector or text to wait for on the page before returning the result, up to 500 characters.",
-    )
-    geo_code: Optional[str] = Field(
-        default=None,
+        description="Pause until a specific CSS selector or text appears on the page. Useful for content that loads asynchronously after the initial page load. Requires a rendered page. Setting this parameter automatically forces browserRendering to true.",
+    ),
+    # Listed after Field, so the selector is trimmed before the length checks,
+    # as in the SDK. The schema keeps showing the 1 to 500 character range.
+    BeforeValidator(_trim),
+]
+_GeoCode = Annotated[
+    Optional[str],
+    Field(
         pattern="^[A-Za-z]{2}$",
         description="Two-letter country code to load the page from, sent in lowercase.",
-    )
-    max_age: int = Field(
-        default=0,
+    ),
+]
+_MaxAge = Annotated[
+    int,
+    Field(
         ge=0,
         le=604800000,
         strict=True,
-        description="Return a cached result of the same request when it is newer than the selected age. A cached result costs the same tokens as the original scrape.",
-    )
-    max_retries: Optional[int] = Field(
-        default=None,
+        description="Return a cached result of the same request when it is newer than the selected age. Set to 0 to always fetch fresh results. A cached result costs the same tokens as the original scrape.",
+    ),
+]
+_MaxRetries = Annotated[
+    Optional[int],
+    Field(
         ge=0,
+        le=_MAX_SDK_INTEGER,
         strict=True,
         description="Maximum number of retries, as a nonnegative integer. Omit this parameter for no limit.",
-    )
-
-    @field_validator("wait_for_selector")
-    @classmethod
-    def _selector(cls, value: Optional[str]) -> Optional[str]:
-        return _nonblank(value, "wait_for_selector")
-
-
-class LoadingInput(PageInput):
-    """Loading controls accepted by HTML, Markdown, and JSON extraction."""
-
-    browser_rendering: Optional[bool] = Field(
-        default=None,
-        description="Whether to load the page in a browser: true always does and false never does. Omit it to load the page without a browser first and switch to a browser automatically if the request is blocked.",
-    )
-    warm_start: bool = Field(
-        default=False,
+    ),
+]
+_TokenCap = Annotated[
+    Optional[int],
+    Field(
+        ge=1,
+        le=_MAX_SDK_INTEGER,
         strict=True,
-        description="Whether to open the site's home page first to warm the session before loading the target URL.",
-    )
-    block_resources: bool = Field(
-        default=False,
-        description="Whether to block images, fonts, and stylesheets while loading the page.",
-    )
-
+        description="Maximum total tokens the scrape and its retries can use. Automatic retries are bounded by this cap, so the total tokens for a single run stay at or below the value you set. Omit for no limit.",
+    ),
+]
+_Cookies = Annotated[
+    Optional[str],
+    Field(
+        min_length=1,
+        description="Cookies to send to the target site, as name=value pairs separated by semicolons (URL-encoded), for pages behind a login session. The gateway sends them as the Cookie header and never forwards the parameter itself. A standard Cookie request header works too; this parameter wins when both are sent. Requests with cookies skip the result cache.",
+    ),
+    _nonblank("cookies"),
+]
 
 _SCREENSHOT_VIEWPORT = re.compile(r"([0-9]{3,4})x([0-9]{3,4})(?:-([0-9]{2,3}))?")
 _SCREENSHOT_AREA_HINT = (
@@ -145,33 +185,65 @@ def _is_screenshot_area(value: Any) -> bool:
     return 100 <= width <= 3840 and 100 <= height <= 3840 and 25 <= zoom <= 300
 
 
-class ScrapeHtmlInput(LoadingInput):
-    screenshot: Union[Literal[False], str] = Field(
-        default=False,
-        description="Screenshot to capture with the HTML: false for none, full for the entire page, top for the first viewport, or a WIDTHxHEIGHT viewport from 100 to 3840 pixels with an optional -ZOOM percent from 25 to 300, such as 1280x800 or 1920x1080-75. Setting a screenshot also sends browserRendering=true.",
-    )
+class UrlInput(_ToolInput):
+    url: str = Field(description="Absolute HTTP or HTTPS URL of the page to process.")
 
-    @field_validator("screenshot", mode="before")
+    @field_validator("url")
     @classmethod
-    def _screenshot(cls, value: Any) -> Any:
-        if value is False or _is_screenshot_area(value):
-            return value
-        raise ValueError(
-            f"screenshot must be false, full, top, or {_SCREENSHOT_AREA_HINT}"
-        )
+    def _http_url(cls, value: str) -> str:
+        parsed = urlparse(value)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("url must be an HTTP or HTTPS URL")
+        return value
 
 
-class ScrapeMarkdownInput(LoadingInput):
-    """Markdown accepts the HTML controls without a screenshot."""
+class ScrapeHtmlInput(UrlInput):
+    # The SDK sends browserRendering=true with a screenshot or a selector. The
+    # screenshot is a boolean, so capture areas such as "full" or "1280x800"
+    # fail validation.
+    browser_rendering: _BrowserRendering = None
+    timeout: _Timeout = 300
+    warm_start: _WarmStart = False
+    block_resources: _BlockResources = False
+    wait_for_selector: _WaitForSelector = None
+    geo_code: _GeoCode = None
+    max_age: _MaxAge = 0
+    max_retries: _MaxRetries = None
+    screenshot: bool = Field(
+        default=False,
+        description="Capture a screenshot too (forces browser rendering). Set to true to include a screenshot, or false (default) for none.",
+    )
+    token_cap: _TokenCap = None
+    cookies: _Cookies = None
 
 
-class GetScreenshotInput(PageInput):
-    """Screenshots always render in a browser; the area defaults to the full page."""
+class ScrapeMarkdownInput(UrlInput):
+    # Markdown accepts the HTML controls without a screenshot.
+    browser_rendering: _BrowserRendering = None
+    timeout: _Timeout = 300
+    warm_start: _WarmStart = False
+    block_resources: _BlockResources = False
+    wait_for_selector: _WaitForSelector = None
+    geo_code: _GeoCode = None
+    max_age: _MaxAge = 0
+    max_retries: _MaxRetries = None
+    token_cap: _TokenCap = None
+    cookies: _Cookies = None
 
+
+class GetScreenshotInput(UrlInput):
+    # Screenshots always render in a browser; the area defaults to the full page.
     screenshot: str = Field(
         default="full",
-        description="Screenshot area to capture: full for the entire scroll height, top for the first viewport, or a WIDTHxHEIGHT viewport from 100 to 3840 pixels with an optional -ZOOM percent from 25 to 300, such as 1280x800 or 1920x1080-75.",
+        description="full (default) captures the entire scroll height, top captures the first viewport, or a custom size WIDTHxHEIGHT with optional -ZOOM, e.g. 1280x800 or 1920x1080-75. Width/height 100 to 3840, zoom 25 to 300.",
     )
+    timeout: _Timeout = 300
+    wait_for_selector: _WaitForSelector = None
+    geo_code: _GeoCode = None
+    max_age: _MaxAge = 0
+    max_retries: _MaxRetries = None
+    token_cap: _TokenCap = None
+    cookies: _Cookies = None
 
     @field_validator("screenshot", mode="before")
     @classmethod
@@ -181,20 +253,31 @@ class GetScreenshotInput(PageInput):
         raise ValueError(f"screenshot must be full, top, or {_SCREENSHOT_AREA_HINT}")
 
 
-class ScrapeJsonInput(LoadingInput):
+class ScrapeJsonInput(UrlInput):
+    # JSON extraction accepts no cookies. Its screenshot does not force a
+    # browser; a selector does.
     prompt: str = Field(
         default="Extract all data as complete as possible.",
         min_length=1,
-        description="Instructions describing the data to extract. Append Json Schema: and a JSON schema to shape the output.",
+        description="Describe the data shape you want back (e.g. fields like title, price, rating). This prompt only parses the scraped content. It cannot instruct the scraper flow itself.",
     )
     html: bool = Field(
         default=True,
         description="Whether to include the page HTML in the response.",
     )
+    browser_rendering: _BrowserRendering = None
+    timeout: _Timeout = 300
+    warm_start: _WarmStart = False
+    block_resources: _BlockResources = False
+    wait_for_selector: _WaitForSelector = None
+    geo_code: _GeoCode = None
+    max_age: _MaxAge = 0
+    max_retries: _MaxRetries = None
     screenshot: bool = Field(
         default=False,
         description="Whether to include a base64 screenshot in the response.",
     )
+    token_cap: _TokenCap = None
 
     @field_validator("prompt")
     @classmethod
@@ -232,7 +315,8 @@ class WebSearchInput(_ToolInput):
 
 
 class StatusInput(_ToolInput):
-    """Status takes no service parameters, matching the CLI."""
+    # Status takes no service parameters, matching the CLI.
+    pass
 
 
 class MrScraperBaseTool(BaseTool):
@@ -346,7 +430,9 @@ class MrScraperScrapeBrand(MrScraperBaseTool):
 
 class MrScraperScrapeJSON(MrScraperBaseTool):
     name: str = "mrscraper_scrape_json"
-    description: str = "Extract structured JSON from a page using a natural-language prompt. Append Json Schema: and a JSON schema to shape the output."
+    description: str = (
+        "Extract structured JSON from a page using a natural-language prompt."
+    )
     args_schema: type[BaseModel] = ScrapeJsonInput
     sdk_method: ClassVar[str] = "scrape_json"
 
