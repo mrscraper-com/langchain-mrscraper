@@ -143,7 +143,7 @@ _MaxRetries = Annotated[
         ge=0,
         le=_MAX_SDK_INTEGER,
         strict=True,
-        description="Maximum number of retries, as a nonnegative integer. Omit this parameter for no limit.",
+        description="Maximum number of retries, as a non-negative integer. Omit this parameter for no limit.",
     ),
 ]
 _TokenCap = Annotated[
