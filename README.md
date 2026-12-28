@@ -16,7 +16,7 @@ Seven services share the same descriptions, parameter meanings, and defaults acr
 | [Get screenshot](#get-screenshot)   | `mrscraper_get_screenshot`  | Capture a base64 PNG screenshot of the full page, the first viewport, or a custom viewport. Browser rendering is always enabled. |
 | [Scrape brand](#scrape-brand)       | `mrscraper_scrape_brand`    | Extract a website's colors, typography, logos, and social links as JSON.                                                         |
 | [Scrape JSON](#scrape-json)         | `mrscraper_scrape_json`     | Extract structured JSON from a page using a natural-language prompt.                                                             |
-| [Web search](#web-search)           | `mrscraper_web_search`      | Search the web and return ranked results with titles, URLs, descriptions, and sources.                                           |
+| [Web search](#web-search)           | `mrscraper_web_search`      | Search the web and return titles, URLs, descriptions, and sources.                                                               |
 
 ## Installation
 
@@ -451,7 +451,7 @@ Decoded response after `json.loads(tool.invoke(...))`:
 
 #### Description
 
-Search the web and return ranked results with titles, URLs, descriptions, and sources.
+Search the web and return titles, URLs, descriptions, and sources.
 
 #### Parameters
 

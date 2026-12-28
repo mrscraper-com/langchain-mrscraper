@@ -439,7 +439,7 @@ class MrScraperScrapeJSON(MrScraperBaseTool):
 
 class MrScraperWebSearch(MrScraperBaseTool):
     name: str = "mrscraper_web_search"
-    description: str = "Search the web and return ranked results with titles, URLs, descriptions, and sources."
+    description: str = "Search the web and return titles, URLs, descriptions, and sources."
     args_schema: type[BaseModel] = WebSearchInput
     sdk_method: ClassVar[str] = "web_search"
 
